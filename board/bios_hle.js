@@ -9,9 +9,8 @@ export class BiosHLE {
   }
 
   handleInt(vec, cpu) {
-    if (vec === 0x21 && this.dos) {
-      return this.dos.handleInt21(cpu);
-    }
+  if (vec === 0x21) return false; // INT 21h は DosHLE に任せる
+  const ah = cpu.getReg8(4);
     // ...
 
   // キー入力を外部から渡す場合用
