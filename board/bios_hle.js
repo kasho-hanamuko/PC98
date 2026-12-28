@@ -1,13 +1,8 @@
-// bios_hle.js の修正例
 export class BiosHLE {
-  constructor(bus, keyboard, fdc, dos) {
+  constructor(bus) {
     this.bus = bus;
-    this.keyboard = keyboard;
-    this.fdc = fdc;
-    this.dos = dos;
     this.keyQueue = [];
   }
-    // ...
 
   // キー入力を外部から渡す場合用
   pushKey(code) {
