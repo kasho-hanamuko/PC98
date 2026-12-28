@@ -5,6 +5,7 @@ export class DosHLE {
     this.handles = new Map();
     this.nextHandle = 5;
     this.nextFreeSeg = 0x4000;
+    this.memBlocks = []; // { seg, size } の昇順リスト
   }
 
   mountFiles(fileEntries) {
@@ -17,7 +18,7 @@ export class DosHLE {
     console.log('[DOS] Mounted ' + this.files.size + ' files:', [...this.files.keys()]);
   }
 
-  loadExe(filename, cpu) {
+  loadExe(filename, cpu, keepRam = false) {
     const data = this.files.get(filename.toUpperCase());
     if (!data) {
       console.error('[DOS] File not found: ' + filename);
@@ -43,7 +44,13 @@ export class DosHLE {
     const loadSeg = pspSeg + 0x10;
     const loadPhys = loadSeg << 4;
 
-    this.bus.ram.fill(0);
+    if (!keepRam) {
+      this.bus.ram.fill(0);
+    }
+
+    // INT 21h のデフォルトベクタを F000:0021 (HLEトラップ) に設定
+    this.bus.memWrite16(0x21 * 4, 0x0021);
+    this.bus.memWrite16(0x21 * 4 + 2, 0xF000);
 
     // PSP (0x1000:0000) の最小限の初期化
     const pspPhys = pspSeg << 4;
@@ -64,7 +71,10 @@ export class DosHLE {
     }
 
     // 解凍後のプログラム本体と重ならないよう 0x4000 以降を空きメモリにする
-    this.nextFreeSeg = 0x4000;
+    if (!keepRam) {
+      this.nextFreeSeg = 0x4000;
+      this.memBlocks = [];
+    }
 
     cpu.reset();
     cpu.sregs[0] = pspSeg;
@@ -91,6 +101,12 @@ export class DosHLE {
 
   handleInt21(cpu) {
     const ah = cpu.getReg8(4);
+    if (this.traceMain > 0) {
+      this.traceMain--;
+      console.error(
+        `[MAIN INT21] AH=0x${ah.toString(16)} AL=0x${cpu.getReg8(0).toString(16)} BX=0x${cpu.regs[3].toString(16)} DX=0x${cpu.regs[2].toString(16)}`
+      );
+    }
 
     if (this.handles.has(5)) {
       console.log(
@@ -116,8 +132,14 @@ export class DosHLE {
 
       case 0x25: { // 割り込みベクタ設定 (AL=番号, DS:DX=ハンドラ)
         const vec = cpu.getReg8(0);
+        console.log('[DOS] SetVec INT 0x' + vec.toString(16) + ' -> ' + cpu.sregs[3].toString(16) + ':' + cpu.regs[2].toString(16));
         this.bus.memWrite16(vec * 4, cpu.regs[2]);      // DX (offset)
         this.bus.memWrite16(vec * 4 + 2, cpu.sregs[3]); // DS (segment)
+        return true;
+      }
+
+      case 0x29: { // ファイル名のFCB変換 (簡易実装: 成功を返す)
+        cpu.setReg8(0, 0x00); // AL = 0 (ワイルドカードなし・成功)
         return true;
       }
 
@@ -134,20 +156,39 @@ export class DosHLE {
         return true;
       }
 
-      case 0x3D: { // ファイルオープン
+      case 0x3C: { // ファイル新規作成・切り詰め
         const rawName = this.readAsciiZ(cpu.sregs[3], cpu.regs[2]);
         const baseName = rawName.split(/[\\/]/).pop().toUpperCase();
-        const data = this.files.get(baseName);
+        const data = new Uint8Array(0);
+        this.files.set(baseName, data);
+        const handle = this.nextHandle++;
+        this.handles.set(handle, { data, pos: 0, name: baseName });
+        cpu.setReg16(0, handle);
+        cpu.setFlag(0x01, false);
+        return true;
+      }
+
+      case 0x3D: { // ファイルオープン (AL: 0=読込, 1=書込, 2=読み書き)
+        const mode = cpu.getReg8(0) & 3;
+        const rawName = this.readAsciiZ(cpu.sregs[3], cpu.regs[2]);
+        const baseName = rawName.split(/[\\/]/).pop().toUpperCase();
+        let data = this.files.get(baseName);
+        if (!data && mode !== 0) {
+          // 書き込み/読み書きモードで存在しない場合は新規作成
+          data = new Uint8Array(0);
+          this.files.set(baseName, data);
+        }
+        
+        console.error(`[DOS] Open: ${rawName}`);
         if (data) {
           const handle = this.nextHandle++;
           this.handles.set(handle, { data, pos: 0, name: baseName });
           cpu.setReg16(0, handle);
           cpu.setFlag(0x01, false);
-          console.log('[DOS] Open OK: ' + baseName + ' (handle=' + handle + ')');
         } else {
+          console.error(`[DOS] Open FAILED: ${rawName} (mode=${mode})`);
           cpu.setReg16(0, 2);
           cpu.setFlag(0x01, true);
-          console.warn('[DOS] Open FAILED: ' + rawName);
         }
         return true;
       }
@@ -172,18 +213,37 @@ export class DosHLE {
         }
         cpu.setReg16(0, toRead);
         cpu.setFlag(0x01, false);
-        console.log('[DOS] Read: ' + h.name + ' req=' + count + ' got=' + toRead + ' pos=' + h.pos);
+        const preview = Array.from(h.data.slice(h.pos - toRead, h.pos - toRead + Math.min(16, toRead)))
+          .map(b => b.toString(16).padStart(2, '0')).join(' ');
+        console.log('[DOS] Read: ' + h.name + ' req=' + count + ' got=' + toRead + ' dst=' + cpu.sregs[3].toString(16) + ':' + cpu.regs[2].toString(16) + ' head=[' + preview + ']');
         return true;
       }
 
       case 0x40: { // ファイル/画面への書き込み (BX=ハンドル, CX=バイト数, DS:DX=データ)
         const handle = cpu.regs[3];
         const count = cpu.regs[1];
+        if (handle <= 2) { // 標準出力・標準エラー
+          cpu.setReg16(0, count);
+          cpu.setFlag(0x01, false);
+          return true;
+        }
+        const h = this.handles.get(handle);
+        if (!h) {
+          cpu.setReg16(0, 6);
+          cpu.setFlag(0x01, true);
+          return true;
+        }
         const src = cpu.phys(cpu.sregs[3], cpu.regs[2]);
-        const bytes = new Uint8Array(count);
-        for (let i = 0; i < count; i++) bytes[i] = this.bus.memRead8(src + i);
-        const text = new TextDecoder('shift-jis').decode(bytes);
-        console.log('[DOS OUT h=' + handle + ' len=' + count + '] ' + text);
+        const needed = h.pos + count;
+        if (needed > h.data.length) {
+          const next = new Uint8Array(needed);
+          next.set(h.data);
+          h.data = next;
+          this.files.set(h.name, next);
+        }
+        for (let i = 0; i < count; i++) {
+          h.data[h.pos++] = this.bus.memRead8(src + i);
+        }
         cpu.setReg16(0, count);
         cpu.setFlag(0x01, false);
         return true;
@@ -204,6 +264,19 @@ export class DosHLE {
         return true;
       }
 
+      case 0x43: { // ファイル属性取得/設定 (AL=00h: 取得, AL=01h: 設定)
+        const rawName = this.readAsciiZ(cpu.sregs[3], cpu.regs[2]);
+        const baseName = rawName.split(/[\\/]/).pop().toUpperCase();
+        if (this.files.has(baseName)) {
+          cpu.setReg16(1, 0x0020); // CX = 通常ファイル属性
+          cpu.setFlag(0x01, false);
+        } else {
+          cpu.setReg16(0, 2);      // AX = File not found
+          cpu.setFlag(0x01, true);
+        }
+        return true;
+      }
+
       case 0x44: { // IOCTL (AL=00h: デバイス情報取得)
         const al = cpu.getReg8(0);
         if (al === 0x00) {
@@ -216,33 +289,82 @@ export class DosHLE {
 
       case 0x48: { // メモリ確保 (BX=パラグラフ数 -> AX=確保セグメント)
         const paras = cpu.regs[3];
-        if (this.nextFreeSeg + paras > 0x9F00) {
-          cpu.setReg16(0, 8);
-          cpu.setReg16(3, Math.max(0, 0x9F00 - this.nextFreeSeg));
-          cpu.setFlag(0x01, true);
-        } else {
-          const seg = this.nextFreeSeg;
-          this.nextFreeSeg += paras + 1;
-          cpu.setReg16(0, seg);
+        const minSeg = 0x4000;
+        const maxSeg = 0x9F00;
+        let cur = minSeg;
+        let maxGap = 0;
+        let allocSeg = -1;
+
+        for (let i = 0; i <= this.memBlocks.length; i++) {
+          const next = (i < this.memBlocks.length) ? this.memBlocks[i].seg : maxSeg;
+          const gap = next - cur;
+          if (gap > maxGap) maxGap = gap;
+          if (allocSeg === -1 && gap >= paras) {
+            allocSeg = cur;
+            this.memBlocks.splice(i, 0, { seg: allocSeg, size: paras });
+            break;
+          }
+          if (i < this.memBlocks.length) {
+            cur = this.memBlocks[i].seg + this.memBlocks[i].size;
+          }
+        }
+
+        if (allocSeg !== -1) {
+          cpu.setReg16(0, allocSeg);
           cpu.setFlag(0x01, false);
+        } else {
+          cpu.setReg16(0, 8);      // Insufficient memory
+          cpu.setReg16(3, maxGap); // 最大空きパラグラフ数
+          cpu.setFlag(0x01, true);
         }
         return true;
       }
 
       case 0x49: { // メモリ解放 (ES=セグメント)
+        const seg = cpu.sregs[0];
+        const idx = this.memBlocks.findIndex(b => b.seg === seg);
+        if (idx !== -1) this.memBlocks.splice(idx, 1);
         cpu.setFlag(0x01, false);
         return true;
       }
 
       case 0x4A: { // メモリブロックサイズ変更 (ES=セグメント, BX=新サイズ)
-        const endSeg = cpu.sregs[0] + cpu.regs[3] + 1;
-        if (endSeg > this.nextFreeSeg) this.nextFreeSeg = endSeg;
-        cpu.setFlag(0x01, false);
+        const seg = cpu.sregs[0];
+        const newSize = cpu.regs[3];
+        const idx = this.memBlocks.findIndex(b => b.seg === seg);
+        if (idx !== -1) {
+          const next = (idx + 1 < this.memBlocks.length) ? this.memBlocks[idx + 1].seg : 0x9F00;
+          const maxAvail = next - seg;
+          if (newSize <= maxAvail) {
+            this.memBlocks[idx].size = newSize;
+            cpu.setFlag(0x01, false);
+          } else {
+            cpu.setReg16(0, 8);
+            cpu.setReg16(3, maxAvail);
+            cpu.setFlag(0x01, true);
+          }
+        } else {
+          cpu.setFlag(0x01, false);
+        }
+        return true;
+      }
+
+      case 0x4B: { // プログラム実行 (EXEC: DS:DX = ファイル名)
+        const rawName = this.readAsciiZ(cpu.sregs[3], cpu.regs[2]);
+        const baseName = rawName.split(/[\\/]/).pop().toUpperCase();
+        console.error('[DOS] EXEC -> ' + baseName);
+        this.traceMain = 30;
+        if (this.loadExe(baseName, cpu, true)) {
+          cpu.setFlag(0x01, false);
+        } else {
+          cpu.setReg16(0, 2); // File not found
+          cpu.setFlag(0x01, true);
+        }
         return true;
       }
 
       case 0x4C: { // プログラム終了
-        console.log('[DOS] Program exited with code ' + cpu.getReg8(0));
+        console.error('[DOS] Program exited with code ' + cpu.getReg8(0));
         cpu.halted = true;
         return true;
       }
