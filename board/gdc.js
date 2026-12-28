@@ -95,6 +95,10 @@ export class TextGDC {
         return glyph[isLeft ? line : (16 + line)];
       },
       onOut: (v) => {
+        this._a9Count = (this._a9Count || 0) + 1;
+        if (this._a9Count === 1 || this._a9Count === 100 || this._a9Count === 1000) {
+          console.error(`[GDC] 0xA9 count=${this._a9Count} hi=0x${this.cgCodeHi.toString(16)} lo=0x${this.cgCodeLo.toString(16)} val=0x${(v & 0xFF).toString(16)}`);
+        }
         // 外字パターンの書き込み (0x76xx 等)
         const key = (this.cgCodeHi << 8) | this.cgCodeLo;
         let glyph = this.gaijiCache.get(key);
