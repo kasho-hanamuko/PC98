@@ -9,14 +9,12 @@ export class CPU8086 {
     this.regs = new Uint16Array(8);   // [AX, CX, DX, BX, SP, BP, SI, DI]
     this.regsHi = new Uint16Array(8); // 32bitレジスタの上位16bit
     this.regs[4] = 0xFFFE;            // SP
-    this.sregs = new Uint16Array(4);  // [ES, CS, SS, DS]
+    this.sregs = new Uint16Array(6);  // [ES, CS, SS, DS, FS, GS]
     this.ip = 0x0100;
     this.flags = 0x0202; // bit1=1, IF(bit9)=1
     this.halted = false;
+    this.crashed = false;
     this.cycles = 0;
-    this.trace = []; // 直前の実行履歴（デバッグ用）
-    this.zeroCount = 0;
-    this.watchVal = -1;
   }
 
   getReg16(i) { return this.regs[i & 7]; }
@@ -116,7 +114,8 @@ export class CPU8086 {
     return v;
   }
   triggerInterrupt(vec) {
-    if (!this.getFlag(0x200)) return false; // 割り込み禁止(IF=0)なら無視
+    if (this.crashed) return false;
+    if (!this.getFlag(0x200)) return false;
     const newIp = this.bus.memRead16(vec * 4);
     const newCs = this.bus.memRead16(vec * 4 + 2);
     if (newIp === 0 && newCs === 0) return false; // 未登録なら無視
@@ -278,6 +277,58 @@ export class CPU8086 {
     return v;
   }
 
+  shiftOp32(op, val, count) {
+    count &= 0x1F;
+    if (count === 0) return val >>> 0;
+    let v = val >>> 0;
+    for (let i = 0; i < count; i++) {
+      const cf = this.getFlag(0x01) ? 1 : 0;
+      switch (op) {
+        case 0: { // ROL
+          const msb = (v >>> 31) & 1;
+          v = ((v << 1) | msb) >>> 0;
+          this.setFlag(0x01, msb !== 0);
+          break;
+        }
+        case 1: { // ROR
+          const lsb = v & 1;
+          v = ((v >>> 1) | (lsb << 31)) >>> 0;
+          this.setFlag(0x01, lsb !== 0);
+          break;
+        }
+        case 2: { // RCL
+          const msb = (v >>> 31) & 1;
+          v = ((v << 1) | cf) >>> 0;
+          this.setFlag(0x01, msb !== 0);
+          break;
+        }
+        case 3: { // RCR
+          const lsb = v & 1;
+          v = ((v >>> 1) | (cf << 31)) >>> 0;
+          this.setFlag(0x01, lsb !== 0);
+          break;
+        }
+        case 4: // SHL
+          this.setFlag(0x01, (v & 0x80000000) !== 0);
+          v = (v << 1) >>> 0;
+          break;
+        case 5: // SHR
+          this.setFlag(0x01, (v & 1) !== 0);
+          v = v >>> 1;
+          break;
+        case 7: // SAR
+          this.setFlag(0x01, (v & 1) !== 0);
+          v = ((v | 0) >> 1) >>> 0;
+          break;
+      }
+    }
+    if (op >= 4) {
+      this.setFlag(0x40, v === 0);
+      this.setFlag(0x80, (v & 0x80000000) !== 0);
+    }
+    return v;
+  }
+
   evalCond(cc) {
     const cf = this.getFlag(0x01), pf = this.getFlag(0x04);
     const zf = this.getFlag(0x40), sf = this.getFlag(0x80), of = this.getFlag(0x800);
@@ -303,28 +354,18 @@ export class CPU8086 {
   }
 
   step() {
-    if (this.halted) return false;
-    const startCs = this.sregs[1];
-    const startIp = this.ip;
-    const firstByte = this.bus.memRead8(this.phys(startCs, startIp));
-    this.trace.push(`${startCs.toString(16)}:${startIp.toString(16)} [op=${firstByte.toString(16)}]`);
-    if (this.trace.length > 16) this.trace.shift();
-    const secondByte = this.bus.memRead8(this.phys(startCs, (startIp + 1) & 0xFFFF));
-    if (firstByte === 0x00 && secondByte === 0x00) {
-      this.zeroCount++;
-      if (this.zeroCount >= 4) {
-        console.error('[CPU] Zero mem! init@ec0=' + this.watchVal.toString(16) + ' now@e9d=' + this.bus.memRead16(0x1E0AD).toString(16));
-        let dump = '';
-        for (let i = 0; i < 64; i++) {
-          dump += this.bus.memRead8(0x1E0A0 + i).toString(16).padStart(2, '0') + ' ';
-        }
-        console.error('[DUMP 1d21:e90..ecf] ' + dump);
-        console.error('[TRACE]\n' + this.trace.join('\n'));
-        this.halted = true;
-        return false;
-      }
-    } else {
-      this.zeroCount = 0;
+    if (this.halted || this.crashed) return false;
+
+    // フックされた INT 21h から元の DOS (F000:0021) へチェーンされた場合
+    if (this.sregs[1] === 0xF000 && this.ip === 0x0021) {
+      if (this.bios) this.bios.handleInterrupt(0x21, this);
+      const newCf = this.flags & 0x01;
+      this.ip = this.pop16();
+      this.sregs[1] = this.pop16();
+      const savedFlags = this.pop16();
+      this.flags = (savedFlags & 0x0FD4) | 0x0002 | newCf;
+      this.cycles++;
+      return true;
     }
 
     let segOverride = null;
@@ -346,6 +387,12 @@ export class CPU8086 {
         repMode = 2;
         op = this.fetch8();
       } else if (op === 0xF0) {
+        op = this.fetch8();
+      } else if (op === 0x64) {
+        segOverride = this.sregs[4]; // FS
+        op = this.fetch8();
+      } else if (op === 0x65) {
+        segOverride = this.sregs[5]; // GS
         op = this.fetch8();
       } else {
         break;
@@ -412,25 +459,156 @@ export class CPU8086 {
         this.setReg32(m.reg, this.readRM32(m));
       } else if (op >= 0xB8 && op <= 0xBF) {
         this.setReg32(op - 0xB8, this.fetch32());
+      } else if (op === 0xC1) {
+        const m = this.decodeModRM(segOverride);
+        const cnt = this.fetch8();
+        this.writeRM32(m, this.shiftOp32(m.reg, this.readRM32(m), cnt));
+      } else if (op === 0xD1 || op === 0xD3) {
+        const m = this.decodeModRM(segOverride);
+        const cnt = (op === 0xD3) ? this.getReg8(1) : 1;
+        this.writeRM32(m, this.shiftOp32(m.reg, this.readRM32(m), cnt));
       } else if (op === 0xC7) {
         const m = this.decodeModRM(segOverride);
         this.writeRM32(m, this.fetch32());
-      } else if (op === 0xA5 || op === 0xAB) {
+      } else if (op === 0xF7) {
+        const m = this.decodeModRM(segOverride);
+        const v = this.readRM32(m);
+        switch (m.reg) {
+          case 0: case 1: // TEST r/m32, imm32
+            this.alu32(4, v, this.fetch32());
+            break;
+          case 2: // NOT r/m32
+            this.writeRM32(m, (~v) >>> 0);
+            break;
+          case 3: // NEG r/m32
+            this.writeRM32(m, this.alu32(5, 0, v));
+            break;
+          case 4: { // MUL r/m32 (EDX:EAX = EAX * r/m32)
+            const prod = BigInt(this.getReg32(0)) * BigInt(v);
+            this.setReg32(0, Number(prod & 0xFFFFFFFFn));
+            const hi = Number((prod >> 32n) & 0xFFFFFFFFn);
+            this.setReg32(2, hi);
+            this.setFlag(0x01, hi !== 0);
+            this.setFlag(0x800, hi !== 0);
+            break;
+          }
+          case 5: { // IMUL r/m32 (EDX:EAX = EAX * r/m32 signed)
+            const prod = BigInt(this.getReg32(0) | 0) * BigInt(v | 0);
+            this.setReg32(0, Number(BigInt.asUintN(32, prod)));
+            this.setReg32(2, Number(BigInt.asUintN(32, prod >> 32n)));
+            const ov = prod < -2147483648n || prod > 2147483647n;
+            this.setFlag(0x01, ov);
+            this.setFlag(0x800, ov);
+            break;
+          }
+          case 6: { // DIV r/m32
+            if (v === 0) { console.error('[CPU] DIV32 by zero'); this.halted = true; this.crashed = true; break; }
+            const num = (BigInt(this.getReg32(2)) << 32n) | BigInt(this.getReg32(0));
+            const d = BigInt(v);
+            this.setReg32(0, Number((num / d) & 0xFFFFFFFFn));
+            this.setReg32(2, Number((num % d) & 0xFFFFFFFFn));
+            break;
+          }
+          case 7: { // IDIV r/m32
+            if (v === 0) { console.error('[CPU] IDIV32 by zero'); this.halted = true; this.crashed = true; break; }
+            const num = (BigInt(this.getReg32(2) | 0) << 32n) | BigInt(this.getReg32(0));
+            const d = BigInt(v | 0);
+            this.setReg32(0, Number(BigInt.asUintN(32, num / d)));
+            this.setReg32(2, Number(BigInt.asUintN(32, num % d)));
+            break;
+          }
+        }
+      } else if (op === 0xFF) {
+        const m = this.decodeModRM(segOverride);
+        switch (m.reg) {
+          case 0: { // INC r/m32
+            const res = (this.readRM32(m) + 1) >>> 0;
+            this.writeRM32(m, res);
+            this.setFlag(0x40, res === 0);
+            this.setFlag(0x80, (res & 0x80000000) !== 0);
+            break;
+          }
+          case 1: { // DEC r/m32
+            const res = (this.readRM32(m) - 1) >>> 0;
+            this.writeRM32(m, res);
+            this.setFlag(0x40, res === 0);
+            this.setFlag(0x80, (res & 0x80000000) !== 0);
+            break;
+          }
+          case 6: { // PUSH r/m32
+            const v = this.readRM32(m);
+            this.push16((v >>> 16) & 0xFFFF);
+            this.push16(v & 0xFFFF);
+            break;
+          }
+          default:
+            console.error('[CPU] Unhandled 32-bit FF reg=' + m.reg + ' at CS:IP=' + this.sregs[1].toString(16) + ':' + this.ip.toString(16));
+            this.halted = true;
+            this.crashed = true;
+        }
+      } else if (op === 0x0F) {
+        const op2 = this.fetch8();
+        if (op2 === 0xAF) { // IMUL r32, r/m32
+          const m = this.decodeModRM(segOverride);
+          const a = this.getReg32(m.reg) | 0;
+          const b = this.readRM32(m) | 0;
+          const prod = a * b;
+          this.setReg32(m.reg, Math.imul(a, b) >>> 0);
+          const ov = prod < -2147483648 || prod > 2147483647;
+          this.setFlag(0x01, ov);
+          this.setFlag(0x800, ov);
+        } else if (op2 === 0xB6) { // MOVZX r32, r/m8
+          const m = this.decodeModRM(segOverride);
+          this.setReg32(m.reg, this.readRM(m, false) & 0xFF);
+        } else if (op2 === 0xB7) { // MOVZX r32, r/m16
+          const m = this.decodeModRM(segOverride);
+          this.setReg32(m.reg, this.readRM(m, true) & 0xFFFF);
+        } else if (op2 === 0xBE) { // MOVSX r32, r/m8
+          const m = this.decodeModRM(segOverride);
+          this.setReg32(m.reg, this.sign8(this.readRM(m, false)) >>> 0);
+        } else if (op2 === 0xBF) { // MOVSX r32, r/m16
+          const m = this.decodeModRM(segOverride);
+          this.setReg32(m.reg, this.sign16(this.readRM(m, true)) >>> 0);
+        } else {
+          console.error('[CPU] Unknown 32-bit 0F opcode: 0x' + op2.toString(16) + ' at CS:IP=' + this.sregs[1].toString(16) + ':' + (this.ip - 2).toString(16));
+          this.halted = true;
+          this.crashed = true;
+        }
+      } else if (op === 0x98) { // CWDE (AX -> EAX 符号拡張)
+        this.setReg32(0, this.sign16(this.regs[0]) >>> 0);
+      } else if (op === 0x99) { // CDQ (EAX -> EDX:EAX 符号拡張)
+        this.setReg32(2, (this.regsHi[0] & 0x8000) ? 0xFFFFFFFF : 0x00000000);
+      } else if (op === 0xA1) { // MOV EAX, moffs32
+        const off = this.fetch16();
+        const seg = segOverride ?? this.sregs[3];
+        const lo = this.bus.memRead16(this.phys(seg, off));
+        const hi = this.bus.memRead16(this.phys(seg, (off + 2) & 0xFFFF));
+        this.setReg32(0, (lo | (hi << 16)) >>> 0);
+      } else if (op === 0xA3) { // MOV moffs32, EAX
+        const off = this.fetch16();
+        const seg = segOverride ?? this.sregs[3];
+        this.bus.memWrite16(this.phys(seg, off), this.regs[0]);
+        this.bus.memWrite16(this.phys(seg, (off + 2) & 0xFFFF), this.regsHi[0]);
+      } else if (op === 0xA5 || op === 0xAB || op === 0xAD) {
         const stepVal = this.getFlag(0x400) ? -4 : 4;
         const srcSeg = segOverride ?? this.sregs[3];
         let count = repMode ? this.regs[1] : 1;
         while (count > 0) {
-          if (op === 0xA5) {
+          if (op === 0xA5) { // MOVSD
             const lo = this.bus.memRead16(this.phys(srcSeg, this.regs[6]));
             const hi = this.bus.memRead16(this.phys(srcSeg, (this.regs[6] + 2) & 0xFFFF));
             this.bus.memWrite16(this.phys(this.sregs[0], this.regs[7]), lo);
             this.bus.memWrite16(this.phys(this.sregs[0], (this.regs[7] + 2) & 0xFFFF), hi);
             this.regs[6] = (this.regs[6] + stepVal) & 0xFFFF;
             this.regs[7] = (this.regs[7] + stepVal) & 0xFFFF;
-          } else {
+          } else if (op === 0xAB) { // STOSD
             this.bus.memWrite16(this.phys(this.sregs[0], this.regs[7]), this.regs[0]);
             this.bus.memWrite16(this.phys(this.sregs[0], (this.regs[7] + 2) & 0xFFFF), this.regsHi[0]);
             this.regs[7] = (this.regs[7] + stepVal) & 0xFFFF;
+          } else { // LODSD (0xAD)
+            this.regs[0] = this.bus.memRead16(this.phys(srcSeg, this.regs[6]));
+            this.regsHi[0] = this.bus.memRead16(this.phys(srcSeg, (this.regs[6] + 2) & 0xFFFF));
+            this.regs[6] = (this.regs[6] + stepVal) & 0xFFFF;
           }
           count--;
           if (repMode) this.regs[1] = count;
@@ -511,6 +689,14 @@ export class CPU8086 {
           } else if (op2 >= 0x90 && op2 <= 0x9F) { // SETcc r/m8
             const m = this.decodeModRM(segOverride);
             this.writeRM(m, this.evalCond(op2 & 0x0F) ? 1 : 0, false);
+          } else if (op2 === 0xA0) { // PUSH FS
+            this.push16(this.sregs[4]);
+          } else if (op2 === 0xA1) { // POP FS
+            this.sregs[4] = this.pop16();
+          } else if (op2 === 0xA8) { // PUSH GS
+            this.push16(this.sregs[5]);
+          } else if (op2 === 0xA9) { // POP GS
+            this.sregs[5] = this.pop16();
           } else if (op2 === 0xAF) { // IMUL r16, r/m16
             const m = this.decodeModRM(segOverride);
             const prod = this.sign16(this.getReg16(m.reg)) * this.sign16(this.readRM(m, true));
@@ -539,6 +725,23 @@ export class CPU8086 {
         case 0x17: this.sregs[2] = this.pop16(); break;
         case 0x1E: this.push16(this.sregs[3]); break;
         case 0x1F: this.sregs[3] = this.pop16(); break;
+        case 0x37: { // AAA (加算後のASCII調整)
+          let al = this.getReg8(0);
+          let ah = this.getReg8(4);
+          if ((al & 0x0F) > 9 || this.getFlag(0x10)) {
+            al = (al + 6) & 0x0F;
+            ah = (ah + 1) & 0xFF;
+            this.setFlag(0x01, true);
+            this.setFlag(0x10, true);
+          } else {
+            al &= 0x0F;
+            this.setFlag(0x01, false);
+            this.setFlag(0x10, false);
+          }
+          this.setReg8(0, al);
+          this.setReg8(4, ah);
+          break;
+        }
 
         // 80186 / 286 拡張命令
         case 0x60: {
@@ -620,9 +823,9 @@ export class CPU8086 {
         case 0x89: { const m = this.decodeModRM(segOverride); this.writeRM(m, this.getReg16(m.reg), true); break; }
         case 0x8A: { const m = this.decodeModRM(segOverride); this.setReg8(m.reg, this.readRM(m, false)); break; }
         case 0x8B: { const m = this.decodeModRM(segOverride); this.setReg16(m.reg, this.readRM(m, true)); break; }
-        case 0x8C: { const m = this.decodeModRM(segOverride); this.writeRM(m, this.sregs[m.reg & 3], true); break; }
+        case 0x8C: { const m = this.decodeModRM(segOverride); this.writeRM(m, this.sregs[m.reg & 7], true); break; }
         case 0x8D: { const m = this.decodeModRM(segOverride); this.setReg16(m.reg, m.ea); break; }
-        case 0x8E: { const m = this.decodeModRM(segOverride); this.sregs[m.reg & 3] = this.readRM(m, true); break; }
+        case 0x8E: { const m = this.decodeModRM(segOverride); this.sregs[m.reg & 7] = this.readRM(m, true); break; }
         case 0x8F: { const m = this.decodeModRM(segOverride); this.writeRM(m, this.pop16(), true); break; }
 
         case 0x98: this.regs[0] = this.sign8(this.getReg8(0)) & 0xFFFF; break;
@@ -742,6 +945,24 @@ export class CPU8086 {
 
         case 0xCD: {
           const intNum = this.fetch8();
+          if (intNum === 0x21) {
+            const ah = this.getReg8(4);
+            const isInvalidHandle = (ah === 0x3E || ah === 0x3F || ah === 0x42) && this.regs[3] === 0xFFFF;
+            const vecIp = this.bus.memRead16(0x21 * 4);
+            const vecCs = this.bus.memRead16(0x21 * 4 + 2);
+            if (!isInvalidHandle && !(vecCs === 0xF000 && vecIp === 0x0021) && (vecCs !== 0 || vecIp !== 0)) {
+              if (!this.chainLog) this.chainLog = [];
+              this.chainLog.push(`HOOK-21 AX=${this.regs[0].toString(16)} BX=${this.regs[3].toString(16)} CX=${this.regs[1].toString(16)} from=${this.sregs[1].toString(16)}:${this.ip.toString(16)}`);
+              if (this.chainLog.length > 20) this.chainLog.shift();
+              this.push16(this.flags);   // ← ここが1回だけになっていること！
+              this.push16(this.sregs[1]);
+              this.push16(this.ip);
+              this.setFlag(0x200, false);
+              this.ip = vecIp;
+              this.sregs[1] = vecCs;
+              break;
+            }
+          }
           if (this.bios) {
             const done = this.bios.handleInterrupt(intNum, this);
             if (!done) return false;
@@ -760,6 +981,13 @@ export class CPU8086 {
           const m = this.decodeModRM(segOverride);
           const res = this.shiftOp(m.reg, this.readRM(m, is16), cnt, is16);
           this.writeRM(m, res, is16);
+          break;
+        }
+
+        case 0xD7: { // XLAT (AL = [seg:BX + AL])
+          const seg = segOverride ?? this.sregs[3];
+          const ea = (this.regs[3] + this.getReg8(0)) & 0xFFFF;
+          this.setReg8(0, this.bus.memRead8(this.phys(seg, ea)));
           break;
         }
 
@@ -912,12 +1140,6 @@ export class CPU8086 {
       }
     }
 
-    const curWatch = this.bus.memRead16(0x1E0D0);
-    if (this.watchVal === -1) this.watchVal = curWatch;
-    else if (curWatch !== this.watchVal) {
-      console.error('[WATCH] 1d21:ec0: ' + this.watchVal.toString(16) + ' -> ' + curWatch.toString(16) + ' at ' + startCs.toString(16) + ':' + startIp.toString(16) + ' op=' + firstByte.toString(16));
-      this.watchVal = curWatch;
-    }
     this.cycles++;
     return true;
   }
